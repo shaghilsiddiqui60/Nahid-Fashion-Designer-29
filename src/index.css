@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: "Playfair Display", Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --color-royal: #2454D6;
+  --color-royal-dark: #1B42B0;
+  --color-navy: #14294F;
+  --color-ice: #F2F6FF;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #14294F;
+    background-color: #FFFFFF;
+    scroll-behavior: smooth;
+    scroll-padding-top: 76px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-serif);
+    text-wrap: balance;
+  }
+
+  button,
+  [role="button"],
+  a,
+  input,
+  select,
+  textarea {
+    transition-property: transform, background-color, border-color, color, box-shadow, opacity;
+    transition-duration: 240ms;
+    transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  button:not(:disabled):not([class*="border-b-"]),
+  [role="button"]:not([aria-disabled="true"]):not([class*="border-b-"]),
+  a[class*="bg-"],
+  a[class*="border"]:not([class*="border-b-"]) {
+    border-radius: 0.5rem;
+    cursor: pointer;
+  }
+
+  button:not(:disabled):not([class*="border-b-"]):hover,
+  [role="button"]:not([aria-disabled="true"]):not([class*="border-b-"]):hover,
+  a[class*="bg-"]:hover,
+  a[class*="border"]:not([class*="border-b-"]):hover {
+    transform: translateY(-1.5px);
+  }
+
+  button:not(:disabled):not([class*="border-b-"]):active,
+  [role="button"]:not([aria-disabled="true"]):not([class*="border-b-"]):active,
+  a[class*="bg-"]:active,
+  a[class*="border"]:not([class*="border-b-"]):active {
+    transform: translateY(0) scale(0.97);
+    transition-duration: 110ms;
+  }
+
+  button[class*="bg-[#2454D6]"]:not(:disabled):hover,
+  a[class*="bg-[#2454D6]"]:hover,
+  button[class*="bg-[#14294F]"]:not(:disabled):hover,
+  a[class*="bg-[#14294F]"]:hover {
+    box-shadow: 0 10px 22px -8px rgba(36, 84, 214, 0.42);
+  }
+
+  input,
+  select,
+  textarea {
+    border-radius: 0.5rem;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

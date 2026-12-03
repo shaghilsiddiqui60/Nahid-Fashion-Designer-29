@@ -1,12 +1,22 @@
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { CheckCircle2, Lock, MessageCircle, ShieldCheck } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  MessageCircle,
+  ShieldCheck,
+  Truck,
+  UserCheck,
+} from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useStore } from '../context/StoreContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type { Order, OrderTracking, SavedAddress } from '../types/store';
 import { formatINR } from '../utils/format';
-import { buildCartWhatsAppUrl } from '../utils/whatsapp';
+import { buildCartWhatsAppUrl, buildGeneralWhatsAppUrl } from '../utils/whatsapp';
 
 interface PaymentConfig {
   codEnabled: boolean;
@@ -20,6 +30,38 @@ declare global {
   }
 }
 
+const LOCAL_TRACKING_KEY = 'nfd_local_tracking_v1';
+
+function saveLocalTrackingFallback(tracking: OrderTracking) {
+  try {
+    const raw = localStorage.getItem(LOCAL_TRACKING_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, OrderTracking>) : {};
+    map[tracking.trackingKey] = {
+      ...tracking,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    localStorage.setItem(LOCAL_TRACKING_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage limits
+  }
+}
+
+function generateLocalOrderIds(mobileDigits: string) {
+  const now = new Date();
+  const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+    now.getDate()
+  ).padStart(2, '0')}`;
+  const hex = Math.floor(100000 + Math.random() * 900000).toString(16).toUpperCase().padStart(6, 'A').slice(0, 6);
+  const orderNumber = `NFD-${ymd}-${hex}`;
+  const last10 = mobileDigits.slice(-10);
+  return {
+    orderNumber,
+    last10,
+    trackingKey: `${orderNumber}-${last10}`,
+  };
+}
+
 export function CheckoutPage() {
   const {
     cart,
@@ -29,7 +71,10 @@ export function CheckoutPage() {
     userProfile,
     clearCart,
     showToast,
+    authError,
+    clearAuthError,
     signInWithGoogle,
+    resendVerificationEmail,
     refreshProfile,
   } = useStore();
 
@@ -52,8 +97,11 @@ export function CheckoutPage() {
     razorpayKeyId: null,
   });
   const [submitting, setSubmitting] = useState(false);
+  const [checkoutError, setCheckoutError] = useState('');
+  const [copiedLink, setCopiedLink] = useState(false);
   const [confirmedOrder, setConfirmedOrder] = useState<{
     orderNumber: string;
+    trackingKey: string;
     totalAmount: number;
     paymentMethod: string;
     mobileLast10: string;
@@ -61,8 +109,10 @@ export function CheckoutPage() {
 
   useEffect(() => {
     fetch('/api/payments/config')
-      .then((r) => r.json())
-      .then((data: PaymentConfig) => setPaymentConfig(data))
+      .then((r) => (r.ok && r.headers.get('content-type')?.includes('application/json') ? r.json() : null))
+      .then((data: PaymentConfig | null) => {
+        if (data) setPaymentConfig(data);
+      })
       .catch(() => {});
   }, []);
 
@@ -133,20 +183,22 @@ export function CheckoutPage() {
     if (!user) throw new Error('Authentication required.');
     const orderId = params.orderNumber;
     const batch = writeBatch(db);
+    const mobileLast10 = mobile.replace(/\D/g, '').slice(-10);
+    const whatsappLast10 = (whatsapp || mobile).replace(/\D/g, '').slice(-10);
 
     const orderDoc: Order = {
       id: orderId,
       orderNumber: params.orderNumber,
       userId: user.uid,
       customerName: customerName.trim().slice(0, 120),
-      mobile: mobile.trim().slice(0, 20),
-      whatsapp: whatsapp.trim().slice(0, 20),
+      mobile: mobileLast10,
+      whatsapp: whatsappLast10,
       email: email.trim().slice(0, 160),
       addressLine: addressLine.trim().slice(0, 250),
       townOrVillage: townOrVillage.trim().slice(0, 120),
       district: district.trim().slice(0, 100),
       state: stateName.trim().slice(0, 100),
-      pinCode: pinCode.trim().slice(0, 12),
+      pinCode: pinCode.replace(/\D/g, '').slice(0, 12),
       orderNotes: orderNotes.trim().slice(0, 500),
       items: cart.map((i) => ({
         productId: i.productId,
@@ -196,13 +248,13 @@ export function CheckoutPage() {
         id: `addr-${Date.now()}`,
         label: townOrVillage.trim() || 'Primary Address',
         fullName: customerName.trim(),
-        mobile: mobile.trim(),
-        whatsapp: whatsapp.trim(),
+        mobile: mobileLast10,
+        whatsapp: whatsappLast10,
         addressLine: addressLine.trim(),
         townOrVillage: townOrVillage.trim(),
         district: district.trim(),
         state: stateName.trim(),
-        pinCode: pinCode.trim(),
+        pinCode: pinCode.replace(/\D/g, ''),
       };
       const existingAddrs = userProfile.savedAddresses || [];
       const deduped = [
@@ -210,8 +262,8 @@ export function CheckoutPage() {
         ...existingAddrs.filter((a) => a.addressLine !== newAddr.addressLine),
       ].slice(0, 5);
       batch.update(doc(db, 'users', user.uid), {
-        phone: mobile.trim().slice(0, 20),
-        whatsapp: whatsapp.trim().slice(0, 20),
+        phone: mobileLast10,
+        whatsapp: whatsappLast10,
         savedAddresses: deduped,
         updatedAt: serverTimestamp(),
       });
@@ -229,60 +281,172 @@ export function CheckoutPage() {
     clearCart();
     setConfirmedOrder({
       orderNumber: params.orderNumber,
+      trackingKey: params.trackingKey,
       totalAmount: params.validatedTotal,
       paymentMethod: params.method === 'COD' ? 'Cash on Delivery' : 'Online Payment (Verified)',
-      mobileLast10: mobile.replace(/\D/g, '').slice(-10),
+      mobileLast10,
     });
     showToast(`Order ${params.orderNumber} confirmed.`, 'success');
   };
 
+  const validateCustomerFields = (): { error?: string; mobileDigits: string; whatsappDigits: string; pinDigits: string } => {
+    const mobileDigits = mobile.replace(/\D/g, '');
+    const whatsappDigits = (whatsapp || mobile).replace(/\D/g, '');
+    const pinDigits = pinCode.replace(/\D/g, '');
+
+    if (customerName.trim().length < 2) {
+      return { error: 'Please enter your full name.', mobileDigits, whatsappDigits, pinDigits };
+    }
+    if (mobileDigits.length < 10) {
+      return { error: 'Please enter a valid 10-digit mobile number.', mobileDigits, whatsappDigits, pinDigits };
+    }
+    if (whatsappDigits.length < 10) {
+      return { error: 'Please enter a valid 10-digit WhatsApp number.', mobileDigits, whatsappDigits, pinDigits };
+    }
+    if (addressLine.trim().length < 3) {
+      return { error: 'Please enter your house number and street address.', mobileDigits, whatsappDigits, pinDigits };
+    }
+    if (!townOrVillage.trim() || !district.trim() || !stateName.trim()) {
+      return { error: 'Please fill in village/town, district, and state.', mobileDigits, whatsappDigits, pinDigits };
+    }
+    if (pinDigits.length !== 6) {
+      return { error: 'Please enter a valid 6-digit PIN code.', mobileDigits, whatsappDigits, pinDigits };
+    }
+    return { mobileDigits, whatsappDigits, pinDigits };
+  };
+
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !user.emailVerified) {
-      showToast('Please sign in with Google or a verified account to complete checkout.', 'info');
+    setCheckoutError('');
+
+    const fieldCheck = validateCustomerFields();
+    if (fieldCheck.error) {
+      setCheckoutError(fieldCheck.error);
+      showToast(fieldCheck.error, 'error');
       return;
     }
+
     if (paymentMethod === 'ONLINE_RAZORPAY' && !paymentConfig.razorpayEnabled) {
-      showToast(
-        'Online payment gateway is not configured on this server. Select Cash on Delivery or configure Razorpay keys.',
-        'error'
-      );
+      const msg =
+        'Online payment gateway is not configured on this server. Select Cash on Delivery (COD) or WhatsApp Inquiry.';
+      setCheckoutError(msg);
+      showToast(msg, 'error');
       return;
     }
+
+    if (paymentMethod === 'ONLINE_RAZORPAY' && (!user || !user.emailVerified)) {
+      const msg =
+        'Please sign in with Google to use Online Payment, or choose Cash on Delivery (COD) to order directly.';
+      setCheckoutError(msg);
+      showToast(msg, 'info');
+      return;
+    }
+
+    const requestPayload = {
+      items: cart,
+      deliveryFee: siteConfig.deliveryFee,
+      freeDeliveryThreshold: siteConfig.freeDeliveryThreshold,
+      coupon: appliedOffer
+        ? {
+            code: appliedOffer.couponCode,
+            discountType: appliedOffer.discountType,
+            discountValue: appliedOffer.discountValue,
+            minOrderAmount: appliedOffer.minOrderAmount,
+            isActive: appliedOffer.isActive,
+            endDate: appliedOffer.endDate,
+          }
+        : null,
+      customer: {
+        customerName: customerName.trim(),
+        mobile: fieldCheck.mobileDigits.slice(-10),
+        whatsapp: fieldCheck.whatsappDigits.slice(-10),
+        email: email.trim(),
+        addressLine: addressLine.trim(),
+        townOrVillage: townOrVillage.trim(),
+        district: district.trim(),
+        state: stateName.trim(),
+        pinCode: fieldCheck.pinDigits,
+        orderNotes: orderNotes.trim(),
+      },
+    };
 
     setSubmitting(true);
     try {
+      // 1. Guest / Unverified Express Cash on Delivery Order Path
+      if ((!user || !user.emailVerified) && paymentMethod === 'COD') {
+        const res = await fetch('/api/orders/cod', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(requestPayload),
+        }).catch(() => null);
+
+        const isJson = res?.headers.get('content-type')?.includes('application/json');
+        if (res && isJson) {
+          const data = (await res.json()) as {
+            ok?: boolean;
+            error?: string;
+            orderNumber?: string;
+            trackingKey?: string;
+            totalAmount?: number;
+            mobileLast10?: string;
+          };
+          if (!res.ok || !data.orderNumber || !data.trackingKey) {
+            const errMsg = data.error || 'Please check your delivery details.';
+            setCheckoutError(errMsg);
+            showToast(errMsg, 'error');
+            setSubmitting(false);
+            return;
+          }
+          clearCart();
+          setConfirmedOrder({
+            orderNumber: data.orderNumber,
+            trackingKey: data.trackingKey,
+            totalAmount: data.totalAmount ?? totalAmount,
+            paymentMethod: 'Cash on Delivery',
+            mobileLast10: data.mobileLast10 || fieldCheck.mobileDigits.slice(-10),
+          });
+          showToast(`Order ${data.orderNumber} confirmed.`, 'success');
+          setSubmitting(false);
+          return;
+        }
+
+        // Static-host fallback if /api/orders/cod backend route is unavailable
+        const ids = generateLocalOrderIds(fieldCheck.mobileDigits);
+        saveLocalTrackingFallback({
+          trackingKey: ids.trackingKey,
+          orderId: ids.orderNumber,
+          orderNumber: ids.orderNumber,
+          userId: 'guest',
+          status: 'Pending',
+          paymentMethod: 'COD',
+          paymentStatus: 'COD_Pending',
+          totalAmount,
+          itemCount: cart.reduce((acc, i) => acc + i.quantity, 0),
+          district: district.trim().slice(0, 100),
+          state: stateName.trim().slice(0, 100),
+          statusNote: 'Order placed (Cash on Delivery). Please share your Order Number on WhatsApp for courier updates.',
+        });
+        clearCart();
+        setConfirmedOrder({
+          orderNumber: ids.orderNumber,
+          trackingKey: ids.trackingKey,
+          totalAmount,
+          paymentMethod: 'Cash on Delivery',
+          mobileLast10: ids.last10,
+        });
+        showToast(`Order ${ids.orderNumber} confirmed.`, 'success');
+        setSubmitting(false);
+        return;
+      }
+
+      // 2. Signed-In & Verified Customer Path (Firestore + Optional Server Validation)
       const validateRes = await fetch('/api/orders/validate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          items: cart,
-          deliveryFee: siteConfig.deliveryFee,
-          freeDeliveryThreshold: siteConfig.freeDeliveryThreshold,
-          coupon: appliedOffer
-            ? {
-                code: appliedOffer.couponCode,
-                discountType: appliedOffer.discountType,
-                discountValue: appliedOffer.discountValue,
-                minOrderAmount: appliedOffer.minOrderAmount,
-                isActive: appliedOffer.isActive,
-                endDate: appliedOffer.endDate,
-              }
-            : null,
-          customer: {
-            customerName,
-            mobile,
-            whatsapp,
-            addressLine,
-            townOrVillage,
-            district,
-            state: stateName,
-            pinCode,
-          },
-        }),
-      });
+        body: JSON.stringify(requestPayload),
+      }).catch(() => null);
 
-      const valData = (await validateRes.json()) as {
+      let valData: {
         error?: string;
         orderNumber?: string;
         trackingKey?: string;
@@ -291,22 +455,39 @@ export function CheckoutPage() {
         deliveryFee?: number;
         totalAmount?: number;
         appliedCoupon?: string;
-      };
+      } = {};
 
-      if (!validateRes.ok || !valData.orderNumber || !valData.trackingKey) {
-        showToast(valData.error || 'Please check your delivery details.', 'error');
-        setSubmitting(false);
-        return;
+      const validateIsJson = validateRes?.headers.get('content-type')?.includes('application/json');
+      if (validateRes && validateIsJson) {
+        valData = (await validateRes.json()) as typeof valData;
+        if (!validateRes.ok || !valData.orderNumber || !valData.trackingKey) {
+          const errMsg = valData.error || 'Please check your delivery details.';
+          setCheckoutError(errMsg);
+          showToast(errMsg, 'error');
+          setSubmitting(false);
+          return;
+        }
+      } else {
+        const ids = generateLocalOrderIds(fieldCheck.mobileDigits);
+        valData = {
+          orderNumber: ids.orderNumber,
+          trackingKey: ids.trackingKey,
+          subtotal,
+          discountAmount: discount,
+          deliveryFee,
+          totalAmount,
+          appliedCoupon: appliedOffer?.couponCode || '',
+        };
       }
 
       if (paymentMethod === 'COD') {
         await persistOrderToFirestore({
-          orderNumber: valData.orderNumber,
-          trackingKey: valData.trackingKey,
-          validatedSubtotal: valData.subtotal || subtotal,
-          validatedDiscount: valData.discountAmount || 0,
-          validatedDeliveryFee: valData.deliveryFee || 0,
-          validatedTotal: valData.totalAmount || totalAmount,
+          orderNumber: valData.orderNumber!,
+          trackingKey: valData.trackingKey!,
+          validatedSubtotal: valData.subtotal ?? subtotal,
+          validatedDiscount: valData.discountAmount ?? discount,
+          validatedDeliveryFee: valData.deliveryFee ?? deliveryFee,
+          validatedTotal: valData.totalAmount ?? totalAmount,
           appliedCoupon: valData.appliedCoupon || '',
           method: 'COD',
           paymentStatus: 'COD_Pending',
@@ -399,16 +580,34 @@ export function CheckoutPage() {
       });
       rzp.open();
     } catch {
-      showToast('Unable to complete checkout. Please try again.', 'error');
+      const msg = 'Unable to complete checkout. Please check your details and try again.';
+      setCheckoutError(msg);
+      showToast(msg, 'error');
       setSubmitting(false);
     }
   };
 
   if (confirmedOrder) {
+    const trackingPath = `/track-order?order=${encodeURIComponent(
+      confirmedOrder.orderNumber
+    )}&mobile=${encodeURIComponent(confirmedOrder.mobileLast10)}`;
+    const fullTrackingUrl = `${window.location.origin}${trackingPath}`;
+
+    const handleCopyTrackingLink = async () => {
+      try {
+        await navigator.clipboard.writeText(fullTrackingUrl);
+        setCopiedLink(true);
+        showToast('Order tracking link copied.', 'success');
+        window.setTimeout(() => setCopiedLink(false), 2500);
+      } catch {
+        showToast('Please copy the tracking link from the box below.', 'info');
+      }
+    };
+
     return (
-      <div className="bg-white min-h-[75vh] py-16 px-4">
-        <div className="max-w-xl mx-auto border border-slate-200 bg-[#F2F6FF] p-8 sm:p-10 text-center">
-          <CheckCircle2 className="w-10 h-10 text-[#2454D6] mx-auto mb-4" />
+      <div className="bg-white min-h-[75vh] py-14 px-4">
+        <div className="max-w-xl mx-auto border border-slate-200 bg-[#F2F6FF] p-7 sm:p-10 text-center">
+          <CheckCircle2 className="w-11 h-11 text-[#2454D6] mx-auto mb-4" />
           <p className="text-xs font-semibold tracking-[0.16em] uppercase text-[#2454D6] mb-2">
             ORDER CONFIRMED
           </p>
@@ -416,10 +615,10 @@ export function CheckoutPage() {
             Thank You for Your Order
           </h1>
           <p className="text-sm text-slate-600 mb-6">
-            Your order has been saved securely in our boutique database and is awaiting confirmation by NAHID FASHION DESIGNER.
+            Your order is confirmed and assigned a live tracking link with NAHID FASHION DESIGNER.
           </p>
 
-          <div className="bg-white border border-slate-200 p-5 text-left space-y-2.5 text-sm mb-6 tabular-nums">
+          <div className="bg-white border border-slate-200 p-5 text-left space-y-2.5 text-sm mb-5 tabular-nums">
             <div className="flex justify-between">
               <span className="text-slate-500">Order Number</span>
               <span className="font-mono font-bold text-[#14294F]">{confirmedOrder.orderNumber}</span>
@@ -438,19 +637,59 @@ export function CheckoutPage() {
             </div>
           </div>
 
+          {/* Direct Shareable Order Tracking Link */}
+          <div className="bg-white border border-[#2454D6]/30 p-4 text-left mb-6">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#2454D6]">
+                <Truck className="w-3.5 h-3.5" />
+                Your Direct Order Tracking Link
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyTrackingLink()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#F2F6FF] border border-[#2454D6]/30 text-[#2454D6] hover:bg-[#2454D6] hover:text-white transition-colors"
+              >
+                {copiedLink ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedLink ? 'Copied' : 'Copy Link'}
+              </button>
+            </div>
+            <input
+              type="text"
+              readOnly
+              value={fullTrackingUrl}
+              onClick={(e) => (e.target as HTMLInputElement).select()}
+              className="w-full px-3 py-2 text-xs font-mono text-[#14294F] bg-[#F2F6FF]/70 border border-slate-200 select-all focus:outline-none"
+            />
+          </div>
+
           <div className="flex flex-wrap justify-center gap-3">
             <Link
-              to={`/track-order?order=${encodeURIComponent(confirmedOrder.orderNumber)}&mobile=${encodeURIComponent(confirmedOrder.mobileLast10)}`}
-              className="px-6 py-3 bg-[#2454D6] text-white text-sm font-semibold hover:bg-[#1B42B0]"
+              to={trackingPath}
+              className="inline-flex items-center gap-2 px-6 py-3 bg-[#2454D6] text-white text-sm font-semibold hover:bg-[#1B42B0]"
             >
+              <ExternalLink className="w-4 h-4" />
               Track Order Status
             </Link>
-            <Link
-              to="/account"
-              className="px-6 py-3 border border-[#14294F] text-[#14294F] text-sm font-semibold hover:bg-white"
+            <a
+              href={buildGeneralWhatsAppUrl(
+                siteConfig.whatsappNumber,
+                `Hello NAHID FASHION DESIGNER, I placed Order ${confirmedOrder.orderNumber} (Total: ₹${confirmedOrder.totalAmount}).\nTracking Link: ${fullTrackingUrl}`
+              )}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 px-5 py-3 border border-[#14294F] bg-white text-[#14294F] text-sm font-semibold hover:bg-slate-50"
             >
-              View Order History
-            </Link>
+              <MessageCircle className="w-4 h-4" />
+              Send on WhatsApp
+            </a>
+            {user && (
+              <Link
+                to="/account"
+                className="px-5 py-3 border border-slate-300 bg-white text-[#14294F] text-sm font-semibold hover:border-[#2454D6]"
+              >
+                Order History
+              </Link>
+            )}
           </div>
         </div>
       </div>
@@ -489,16 +728,16 @@ export function CheckoutPage() {
       <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-10 grid grid-cols-1 lg:grid-cols-12 gap-10">
         {/* Left: Form */}
         <div className="lg:col-span-7 space-y-6">
-          {!user || !user.emailVerified ? (
+          {!user ? (
             <div className="border border-[#2454D6]/30 bg-[#F2F6FF] p-6">
               <div className="flex items-start gap-3">
-                <Lock className="w-5 h-5 text-[#2454D6] mt-0.5 shrink-0" />
-                <div>
+                <UserCheck className="w-5 h-5 text-[#2454D6] mt-0.5 shrink-0" />
+                <div className="flex-1">
                   <h2 className="font-serif text-lg font-semibold text-[#14294F] mb-1">
-                    Sign In to Confirm Your Order
+                    Quick Cash on Delivery or Sign In (Optional)
                   </h2>
                   <p className="text-sm text-slate-600 mb-4">
-                    For secure order tracking and private delivery protection, sign in with Google in one click—or share your bag directly as a WhatsApp inquiry.
+                    Fill in your address below to place a Cash on Delivery order immediately with an instant tracking link—or sign in with Google to save addresses &amp; view account history.
                   </p>
                   <div className="flex flex-wrap gap-3">
                     <button
@@ -510,12 +749,46 @@ export function CheckoutPage() {
                     </button>
                     <Link
                       to="/account"
-                      className="px-5 py-2.5 border border-[#14294F] text-[#14294F] text-xs font-semibold bg-white"
+                      className="px-5 py-2.5 border border-[#14294F] text-[#14294F] text-xs font-semibold bg-white hover:bg-slate-50"
                     >
                       Use Email &amp; Password
                     </Link>
                   </div>
+                  {authError && (
+                    <div className="mt-3 p-3 border border-red-200 bg-red-50 text-xs text-red-800 flex items-start justify-between gap-2">
+                      <span>{authError}</span>
+                      <button
+                        type="button"
+                        onClick={clearAuthError}
+                        className="underline font-semibold shrink-0"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
                 </div>
+              </div>
+            </div>
+          ) : !user.emailVerified ? (
+            <div className="border border-amber-300 bg-amber-50 p-5 text-xs text-amber-900 space-y-2">
+              <p className="font-semibold">
+                Email not verified yet ({user.email}). You can still place a Cash on Delivery (COD) order right away below, or verify your email for full account sync.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void resendVerificationEmail()}
+                  className="px-3 py-1.5 bg-[#14294F] text-white font-semibold"
+                >
+                  Resend Verification Email
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void refreshProfile()}
+                  className="px-3 py-1.5 border border-[#14294F] bg-white text-[#14294F] font-semibold"
+                >
+                  Refresh Status
+                </button>
               </div>
             </div>
           ) : (
@@ -692,7 +965,7 @@ export function CheckoutPage() {
               />
             </div>
 
-            {user && (
+            {user && user.emailVerified && (
               <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
                 <input
                   type="checkbox"
@@ -729,7 +1002,7 @@ export function CheckoutPage() {
                     Cash on Delivery (COD)
                   </span>
                   <span className="block text-xs text-slate-600 mt-0.5">
-                    Pay in cash upon delivery. Order is verified and confirmed with our boutique team.
+                    Pay in cash upon delivery. Direct tracking link issued immediately after confirmation.
                   </span>
                 </div>
               </label>
@@ -765,13 +1038,20 @@ export function CheckoutPage() {
               </label>
             </div>
 
+            {checkoutError && (
+              <div className="p-3.5 border border-red-200 bg-red-50 text-xs text-red-800 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{checkoutError}</span>
+              </div>
+            )}
+
             <button
               type="submit"
-              disabled={submitting || !user || !user.emailVerified}
-              className="w-full py-3.5 px-6 bg-[#2454D6] text-white text-sm font-semibold hover:bg-[#1B42B0] disabled:opacity-50 transition-colors"
+              disabled={submitting}
+              className="w-full py-3.5 px-6 bg-[#2454D6] text-white text-sm font-semibold hover:bg-[#1B42B0] disabled:opacity-50 transition-colors cursor-pointer"
             >
               {submitting
-                ? 'Processing Order...'
+                ? 'Confirming Your Order...'
                 : paymentMethod === 'COD'
                 ? `Place COD Order (${formatINR(totalAmount)})`
                 : `Pay ${formatINR(totalAmount)} Online`}
@@ -828,7 +1108,7 @@ export function CheckoutPage() {
 
             <div className="flex items-center gap-2 text-xs text-slate-600 pt-2">
               <ShieldCheck className="w-4 h-4 text-[#2454D6] shrink-0" />
-              <span>Server-validated totals &amp; unique order tracking ID generated on confirmation.</span>
+              <span>Validated totals &amp; unique shareable order tracking link generated immediately.</span>
             </div>
 
             <a

@@ -34,9 +34,12 @@ export function AccountPage() {
     userProfile,
     products,
     wishlistIds,
+    authError,
+    clearAuthError,
     signInWithGoogle,
     signInWithEmail,
     signUpWithEmail,
+    resendVerificationEmail,
     sendPasswordReset,
     logout,
     refreshProfile,
@@ -249,10 +252,23 @@ export function AccountPage() {
           <button
             type="button"
             onClick={() => void signInWithGoogle()}
-            className="w-full py-3 px-4 bg-[#2454D6] text-white text-sm font-semibold hover:bg-[#1B42B0] transition-colors mb-5"
+            className="w-full py-3 px-4 bg-[#2454D6] text-white text-sm font-semibold hover:bg-[#1B42B0] transition-colors mb-4"
           >
             Continue with Google
           </button>
+
+          {authError && (
+            <div className="mb-4 p-3 border border-red-200 bg-red-50 text-xs text-red-800 flex items-start justify-between gap-2">
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={clearAuthError}
+                className="underline font-semibold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           <div className="relative flex items-center justify-center my-5">
             <span className="border-t border-slate-200 w-full" />
@@ -377,6 +393,32 @@ export function AccountPage() {
           </div>
         </div>
       </div>
+
+      {!user.emailVerified && (
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 pt-6">
+          <div className="border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+            <span>
+              Your email <strong>{user.email}</strong> is not verified yet. Please click the verification link in your inbox, then refresh status to view synced orders.
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void resendVerificationEmail()}
+                className="px-3 py-1.5 bg-[#14294F] text-white font-semibold"
+              >
+                Resend Verification Link
+              </button>
+              <button
+                type="button"
+                onClick={() => void refreshProfile()}
+                className="px-3 py-1.5 border border-[#14294F] bg-white text-[#14294F] font-semibold"
+              >
+                Refresh Status
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-10 grid grid-cols-1 lg:grid-cols-12 gap-8">
         {/* Tabs Sidebar */}

@@ -19,6 +19,7 @@ app.use(express.json({ limit: '12mb' }));
 // Runtime directories for Admin Password Hash (.data) & Uploaded Boutique Photos (public/uploads)
 const DATA_DIR = path.resolve(__dirname, '.data');
 const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin-auth.json');
+const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
 const UPLOADS_DIR = path.resolve(__dirname, 'public', 'uploads');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -424,130 +425,394 @@ app.get('/api/payments/config', (_req, res) => {
   });
 });
 
-// Server-side Order Validation & Pricing Verification
+// Server-side Order Validation, Guest COD Persistence & Non-PII Tracking Lookup
 interface OrderLineInput {
   productId: string;
   name: string;
+  image?: string;
   unitPrice: number;
   quantity: number;
   size: string;
   color: string;
 }
 
+type OrderStatusType =
+  | 'Pending'
+  | 'Confirmed'
+  | 'Processing'
+  | 'Shipped'
+  | 'Delivered'
+  | 'Cancelled';
+
+interface StoredGuestOrder {
+  id: string;
+  orderNumber: string;
+  userId: string;
+  customerName: string;
+  mobile: string;
+  whatsapp: string;
+  email: string;
+  addressLine: string;
+  townOrVillage: string;
+  district: string;
+  state: string;
+  pinCode: string;
+  orderNotes: string;
+  items: {
+    productId: string;
+    name: string;
+    image: string;
+    unitPrice: number;
+    quantity: number;
+    size: string;
+    color: string;
+  }[];
+  couponCode: string;
+  subtotal: number;
+  discountAmount: number;
+  deliveryFee: number;
+  totalAmount: number;
+  paymentMethod: 'COD' | 'ONLINE_RAZORPAY';
+  paymentStatus: 'COD_Pending' | 'Paid_Verified';
+  paymentReference: string;
+  status: OrderStatusType;
+  statusNote: string;
+  trackingKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const VALID_ORDER_STATUSES = new Set<OrderStatusType>([
+  'Pending',
+  'Confirmed',
+  'Processing',
+  'Shipped',
+  'Delivered',
+  'Cancelled',
+]);
+
+const ORDER_STATUS_NOTES: Record<OrderStatusType, string> = {
+  Pending: 'Order received by Nahid Fashion Designer boutique.',
+  Confirmed: 'Order confirmed by boutique tailoring team.',
+  Processing: 'Garment stitching, embroidery inspection & finishing in progress.',
+  Shipped: 'Dispatched via courier from Kasba Kandhala.',
+  Delivered: 'Delivered to customer address.',
+  Cancelled: 'Order cancelled by boutique administration.',
+};
+
+function readStoredGuestOrders(): StoredGuestOrder[] {
+  try {
+    if (!fs.existsSync(ORDERS_FILE)) return [];
+    const raw = fs.readFileSync(ORDERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StoredGuestOrder[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredGuestOrders(orders: StoredGuestOrder[]): void {
+  fs.writeFileSync(ORDERS_FILE, JSON.stringify(orders, null, 2), { mode: 0o600 });
+}
+
+interface OrderValidateBody {
+  items?: OrderLineInput[];
+  deliveryFee?: number;
+  freeDeliveryThreshold?: number;
+  coupon?: {
+    code?: string;
+    discountType?: 'percentage' | 'fixed';
+    discountValue?: number;
+    minOrderAmount?: number;
+    isActive?: boolean;
+    endDate?: string;
+  } | null;
+  customer?: {
+    customerName?: string;
+    mobile?: string;
+    whatsapp?: string;
+    email?: string;
+    addressLine?: string;
+    townOrVillage?: string;
+    district?: string;
+    state?: string;
+    pinCode?: string;
+    orderNotes?: string;
+  };
+}
+
+function validateOrderPayload(body: OrderValidateBody):
+  | { error: string }
+  | {
+      orderNumber: string;
+      trackingKey: string;
+      last10Mobile: string;
+      subtotal: number;
+      discountAmount: number;
+      deliveryFee: number;
+      totalAmount: number;
+      appliedCoupon: string;
+      normalizedItems: StoredGuestOrder['items'];
+      customer: {
+        customerName: string;
+        mobile: string;
+        whatsapp: string;
+        email: string;
+        addressLine: string;
+        townOrVillage: string;
+        district: string;
+        state: string;
+        pinCode: string;
+        orderNotes: string;
+      };
+    } {
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (items.length === 0 || items.length > 50) {
+    return { error: 'Cart must contain between 1 and 50 items.' };
+  }
+
+  let subtotal = 0;
+  const normalizedItems: StoredGuestOrder['items'] = [];
+  for (const item of items) {
+    if (
+      !item ||
+      typeof item.productId !== 'string' ||
+      typeof item.unitPrice !== 'number' ||
+      typeof item.quantity !== 'number' ||
+      item.unitPrice < 0 ||
+      item.quantity < 1 ||
+      item.quantity > 50
+    ) {
+      return { error: 'Invalid cart item payload.' };
+    }
+    const unitPrice = Math.round(item.unitPrice);
+    const quantity = Math.round(item.quantity);
+    subtotal += unitPrice * quantity;
+    normalizedItems.push({
+      productId: String(item.productId).slice(0, 128),
+      name: String(item.name || 'Couture Piece').slice(0, 160),
+      image: String(item.image || '').slice(0, 1000),
+      unitPrice,
+      quantity,
+      size: String(item.size || 'Standard').slice(0, 40),
+      color: String(item.color || 'Classic').slice(0, 40),
+    });
+  }
+
+  const customer = body.customer || {};
+  const mobileDigits = String(customer.mobile || '').replace(/\D/g, '');
+  const whatsappDigits = String(customer.whatsapp || customer.mobile || '').replace(/\D/g, '');
+  const pinDigits = String(customer.pinCode || '').replace(/\D/g, '');
+
+  if (!customer.customerName || String(customer.customerName).trim().length < 2) {
+    return { error: 'Please provide your full name.' };
+  }
+  if (mobileDigits.length < 10 || mobileDigits.length > 15) {
+    return { error: 'Please provide a valid 10-digit mobile number.' };
+  }
+  if (whatsappDigits.length < 10 || whatsappDigits.length > 15) {
+    return { error: 'Please provide a valid 10-digit WhatsApp number.' };
+  }
+  if (!customer.addressLine || String(customer.addressLine).trim().length < 3) {
+    return { error: 'Please provide your house number and street address.' };
+  }
+  if (!customer.townOrVillage || !customer.district || !customer.state) {
+    return { error: 'Please complete village/town, district, and state.' };
+  }
+  if (pinDigits.length !== 6) {
+    return { error: 'Please enter a valid 6-digit PIN code.' };
+  }
+
+  let discountAmount = 0;
+  let appliedCoupon = '';
+  if (body.coupon && body.coupon.code && body.coupon.isActive) {
+    const endMs = body.coupon.endDate ? Date.parse(body.coupon.endDate) : Number.POSITIVE_INFINITY;
+    const minAmount = Number(body.coupon.minOrderAmount || 0);
+    if (endMs >= Date.now() && subtotal >= minAmount) {
+      appliedCoupon = String(body.coupon.code).trim().toUpperCase().slice(0, 32);
+      if (body.coupon.discountType === 'percentage') {
+        discountAmount = Math.round((subtotal * Number(body.coupon.discountValue || 0)) / 100);
+      } else {
+        discountAmount = Math.round(Number(body.coupon.discountValue || 0));
+      }
+      discountAmount = Math.min(discountAmount, subtotal);
+    }
+  }
+
+  const baseFee = Math.max(0, Number(body.deliveryFee ?? 150));
+  const freeThreshold = Math.max(0, Number(body.freeDeliveryThreshold ?? 4999));
+  const netAfterDiscount = Math.max(0, subtotal - discountAmount);
+  const deliveryFee = netAfterDiscount >= freeThreshold ? 0 : baseFee;
+  const totalAmount = netAfterDiscount + deliveryFee;
+
+  const now = new Date();
+  const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+    now.getDate()
+  ).padStart(2, '0')}`;
+  const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+  const orderNumber = `NFD-${ymd}-${suffix}`;
+  const last10Mobile = mobileDigits.slice(-10);
+  const trackingKey = `${orderNumber}-${last10Mobile}`;
+
+  return {
+    orderNumber,
+    trackingKey,
+    last10Mobile,
+    subtotal,
+    discountAmount,
+    deliveryFee,
+    totalAmount,
+    appliedCoupon,
+    normalizedItems,
+    customer: {
+      customerName: String(customer.customerName).trim().slice(0, 120),
+      mobile: last10Mobile,
+      whatsapp: whatsappDigits.slice(-10),
+      email: String(customer.email || '').trim().slice(0, 160),
+      addressLine: String(customer.addressLine).trim().slice(0, 250),
+      townOrVillage: String(customer.townOrVillage).trim().slice(0, 120),
+      district: String(customer.district).trim().slice(0, 100),
+      state: String(customer.state).trim().slice(0, 100),
+      pinCode: pinDigits,
+      orderNotes: String(customer.orderNotes || '').trim().slice(0, 500),
+    },
+  };
+}
+
 app.post('/api/orders/validate', (req, res) => {
   try {
-    const body = req.body as {
-      items?: OrderLineInput[];
-      deliveryFee?: number;
-      freeDeliveryThreshold?: number;
-      coupon?: {
-        code?: string;
-        discountType?: 'percentage' | 'fixed';
-        discountValue?: number;
-        minOrderAmount?: number;
-        isActive?: boolean;
-        endDate?: string;
-      } | null;
-      customer?: {
-        customerName?: string;
-        mobile?: string;
-        whatsapp?: string;
-        addressLine?: string;
-        townOrVillage?: string;
-        district?: string;
-        state?: string;
-        pinCode?: string;
-      };
-    };
-
-    const items = Array.isArray(body.items) ? body.items : [];
-    if (items.length === 0 || items.length > 50) {
-      return res.status(400).json({ error: 'Cart must contain between 1 and 50 items.' });
+    const result = validateOrderPayload((req.body || {}) as OrderValidateBody);
+    if ('error' in result) {
+      return res.status(400).json({ error: result.error });
     }
-
-    let subtotal = 0;
-    for (const item of items) {
-      if (
-        !item ||
-        typeof item.productId !== 'string' ||
-        typeof item.unitPrice !== 'number' ||
-        typeof item.quantity !== 'number' ||
-        item.unitPrice < 0 ||
-        item.quantity < 1 ||
-        item.quantity > 50
-      ) {
-        return res.status(400).json({ error: 'Invalid cart item payload.' });
-      }
-      subtotal += Math.round(item.unitPrice) * Math.round(item.quantity);
-    }
-
-    const customer = body.customer || {};
-    const mobileDigits = String(customer.mobile || '').replace(/\D/g, '');
-    const whatsappDigits = String(customer.whatsapp || '').replace(/\D/g, '');
-    const pinDigits = String(customer.pinCode || '').replace(/\D/g, '');
-
-    if (!customer.customerName || String(customer.customerName).trim().length < 2) {
-      return res.status(400).json({ error: 'Please provide your full name.' });
-    }
-    if (mobileDigits.length < 10 || mobileDigits.length > 15) {
-      return res.status(400).json({ error: 'Please provide a valid 10-digit mobile number.' });
-    }
-    if (whatsappDigits.length < 10 || whatsappDigits.length > 15) {
-      return res.status(400).json({ error: 'Please provide a valid WhatsApp number.' });
-    }
-    if (!customer.addressLine || String(customer.addressLine).trim().length < 3) {
-      return res.status(400).json({ error: 'Please provide your house number and street address.' });
-    }
-    if (!customer.townOrVillage || !customer.district || !customer.state) {
-      return res.status(400).json({ error: 'Please complete village/town, district, and state.' });
-    }
-    if (pinDigits.length !== 6) {
-      return res.status(400).json({ error: 'Please enter a valid 6-digit PIN code.' });
-    }
-
-    let discountAmount = 0;
-    let appliedCoupon = '';
-    if (body.coupon && body.coupon.code && body.coupon.isActive) {
-      const endMs = body.coupon.endDate ? Date.parse(body.coupon.endDate) : Number.POSITIVE_INFINITY;
-      const minAmount = Number(body.coupon.minOrderAmount || 0);
-      if (endMs >= Date.now() && subtotal >= minAmount) {
-        appliedCoupon = String(body.coupon.code).trim().toUpperCase();
-        if (body.coupon.discountType === 'percentage') {
-          discountAmount = Math.round((subtotal * Number(body.coupon.discountValue || 0)) / 100);
-        } else {
-          discountAmount = Math.round(Number(body.coupon.discountValue || 0));
-        }
-        discountAmount = Math.min(discountAmount, subtotal);
-      }
-    }
-
-    const baseFee = Math.max(0, Number(body.deliveryFee ?? 150));
-    const freeThreshold = Math.max(0, Number(body.freeDeliveryThreshold ?? 4999));
-    const netAfterDiscount = Math.max(0, subtotal - discountAmount);
-    const deliveryFee = netAfterDiscount >= freeThreshold ? 0 : baseFee;
-    const totalAmount = netAfterDiscount + deliveryFee;
-
-    const now = new Date();
-    const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
-      now.getDate()
-    ).padStart(2, '0')}`;
-    const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
-    const orderNumber = `NFD-${ymd}-${suffix}`;
-    const last10Mobile = mobileDigits.slice(-10);
-    const trackingKey = `${orderNumber}-${last10Mobile}`;
-
     return res.json({
-      orderNumber,
-      trackingKey,
-      subtotal,
-      discountAmount,
-      deliveryFee,
-      totalAmount,
-      appliedCoupon,
+      orderNumber: result.orderNumber,
+      trackingKey: result.trackingKey,
+      subtotal: result.subtotal,
+      discountAmount: result.discountAmount,
+      deliveryFee: result.deliveryFee,
+      totalAmount: result.totalAmount,
+      appliedCoupon: result.appliedCoupon,
     });
   } catch {
     return res.status(500).json({ error: 'Unable to validate order at this time.' });
   }
+});
+
+// Guest / Express COD Order Placement (persists server-side & issues immediate tracking key)
+app.post('/api/orders/cod', (req, res) => {
+  try {
+    const result = validateOrderPayload((req.body || {}) as OrderValidateBody);
+    if ('error' in result) {
+      return res.status(400).json({ error: result.error });
+    }
+
+    const nowIso = new Date().toISOString();
+    const orderRecord: StoredGuestOrder = {
+      id: result.orderNumber,
+      orderNumber: result.orderNumber,
+      userId: 'guest',
+      customerName: result.customer.customerName,
+      mobile: result.customer.mobile,
+      whatsapp: result.customer.whatsapp,
+      email: result.customer.email,
+      addressLine: result.customer.addressLine,
+      townOrVillage: result.customer.townOrVillage,
+      district: result.customer.district,
+      state: result.customer.state,
+      pinCode: result.customer.pinCode,
+      orderNotes: result.customer.orderNotes,
+      items: result.normalizedItems,
+      couponCode: result.appliedCoupon,
+      subtotal: result.subtotal,
+      discountAmount: result.discountAmount,
+      deliveryFee: result.deliveryFee,
+      totalAmount: result.totalAmount,
+      paymentMethod: 'COD',
+      paymentStatus: 'COD_Pending',
+      paymentReference: 'COD',
+      status: 'Pending',
+      statusNote: ORDER_STATUS_NOTES.Pending,
+      trackingKey: result.trackingKey,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existing = readStoredGuestOrders();
+    writeStoredGuestOrders([orderRecord, ...existing].slice(0, 1000));
+
+    return res.json({
+      ok: true,
+      orderNumber: result.orderNumber,
+      trackingKey: result.trackingKey,
+      mobileLast10: result.last10Mobile,
+      subtotal: result.subtotal,
+      discountAmount: result.discountAmount,
+      deliveryFee: result.deliveryFee,
+      totalAmount: result.totalAmount,
+      appliedCoupon: result.appliedCoupon,
+      trackingPath: `/track-order?order=${encodeURIComponent(result.orderNumber)}&mobile=${encodeURIComponent(result.last10Mobile)}`,
+    });
+  } catch {
+    return res.status(500).json({ error: 'Unable to save Cash on Delivery order right now.' });
+  }
+});
+
+// Public non-PII order tracking lookup for guest COD orders
+app.get('/api/orders/track', (req, res) => {
+  const cleanOrd = String(req.query.order || '').trim().toUpperCase();
+  const cleanMob = String(req.query.mobile || '').replace(/\D/g, '').slice(-10);
+  if (!cleanOrd || cleanMob.length !== 10) {
+    return res.status(400).json({ error: 'Valid order number and 10-digit mobile number required.' });
+  }
+  const trackingKey = `${cleanOrd}-${cleanMob}`;
+  const found = readStoredGuestOrders().find((o) => o.trackingKey === trackingKey);
+  if (!found) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+  return res.json({
+    trackingKey: found.trackingKey,
+    orderId: found.id,
+    orderNumber: found.orderNumber,
+    userId: found.userId,
+    status: found.status,
+    paymentMethod: found.paymentMethod,
+    paymentStatus: found.paymentStatus,
+    totalAmount: found.totalAmount,
+    itemCount: found.items.reduce((acc, i) => acc + i.quantity, 0),
+    district: found.district,
+    state: found.state,
+    statusNote: found.statusNote,
+    createdAt: found.createdAt,
+    updatedAt: found.updatedAt,
+  });
+});
+
+// Admin-protected Guest COD order management
+app.get('/api/admin/orders', requireAdminSession, (_req, res) => {
+  return res.json({ orders: readStoredGuestOrders() });
+});
+
+app.patch('/api/admin/orders/:orderNumber/status', requireAdminSession, (req, res) => {
+  const orderNumber = String(req.params.orderNumber || '').trim().toUpperCase();
+  const body = req.body as { status?: unknown };
+  const nextStatus = String(body.status || '') as OrderStatusType;
+  if (!VALID_ORDER_STATUSES.has(nextStatus)) {
+    return res.status(400).json({ error: 'Invalid order status.' });
+  }
+  const orders = readStoredGuestOrders();
+  const idx = orders.findIndex((o) => o.orderNumber === orderNumber);
+  if (idx < 0) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+  orders[idx] = {
+    ...orders[idx],
+    status: nextStatus,
+    statusNote: ORDER_STATUS_NOTES[nextStatus],
+    updatedAt: new Date().toISOString(),
+  };
+  writeStoredGuestOrders(orders);
+  return res.json({ ok: true, order: orders[idx] });
 });
 
 // Create Real Razorpay Order (requires RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET)

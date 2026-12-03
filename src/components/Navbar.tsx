@@ -1,4 +1,4 @@
-import { Menu, MessageCircle, Search, ShoppingBag, User as UserIcon, X } from 'lucide-react';
+import { Menu, MessageCircle, Search, Shield, ShoppingBag, User as UserIcon, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useState } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
@@ -94,7 +94,7 @@ export function Navbar() {
           </button>
 
           <Link
-            to={isAdmin ? '/admin' : '/account'}
+            to="/account"
             aria-label={user ? 'Customer Account' : 'Sign In'}
             className="h-10 w-10 flex items-center justify-center text-[#14294F] hover:text-[#2454D6] transition-colors"
           >
@@ -110,11 +110,23 @@ export function Navbar() {
             <span className="text-xs font-semibold tabular-nums">{cartCount}</span>
           </Link>
 
+          <Link
+            to="/admin"
+            className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+              pathname.startsWith('/admin')
+                ? 'border-[#2454D6] bg-[#F2F6FF] text-[#2454D6]'
+                : 'border-slate-300 text-[#14294F] hover:border-[#2454D6] hover:text-[#2454D6]'
+            }`}
+          >
+            <Shield className="w-3.5 h-3.5 text-[#2454D6]" />
+            {isAdmin ? 'Admin Panel' : 'Admin'}
+          </Link>
+
           <a
             href={buildGeneralWhatsAppUrl(siteConfig.whatsappNumber)}
             target="_blank"
             rel="noopener noreferrer"
-            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-300 text-[#14294F] hover:border-[#2454D6] hover:text-[#2454D6] transition-colors whitespace-nowrap shrink-0"
+            className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-300 text-[#14294F] hover:border-[#2454D6] hover:text-[#2454D6] transition-colors whitespace-nowrap shrink-0"
           >
             <MessageCircle className="w-3.5 h-3.5" />
             WhatsApp
@@ -224,15 +236,14 @@ export function Navbar() {
               >
                 Customer Account
               </NavLink>
-              {isAdmin && (
-                <NavLink
-                  to="/admin"
-                  onClick={() => setMobileOpen(false)}
-                  className="block px-3 py-2.5 text-sm font-semibold text-[#2454D6] bg-[#F2F6FF]"
-                >
-                  Admin Dashboard
-                </NavLink>
-              )}
+              <NavLink
+                to="/admin"
+                onClick={() => setMobileOpen(false)}
+                className="flex items-center gap-2 px-3 py-2.5 text-sm font-semibold text-[#2454D6] bg-[#F2F6FF]"
+              >
+                <Shield className="w-4 h-4" />
+                Admin Panel
+              </NavLink>
               <div className="pt-3 grid grid-cols-2 gap-2">
                 <a
                   href={buildGeneralWhatsAppUrl(siteConfig.whatsappNumber)}

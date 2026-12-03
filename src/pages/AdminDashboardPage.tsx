@@ -100,6 +100,8 @@ export function AdminDashboardPage() {
     offers,
     activeOffers,
     siteConfig,
+    authError: storeAuthError,
+    clearAuthError,
     signInWithGoogle,
     logout,
     showToast,
@@ -107,7 +109,13 @@ export function AdminDashboardPage() {
   } = useStore();
 
   const [tab, setTab] = useState<AdminTab>('overview');
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [firestoreOrders, setFirestoreOrders] = useState<Order[]>([]);
+  const [guestOrders, setGuestOrders] = useState<Order[]>([]);
+  const orders = useMemo(() => {
+    const merged = [...firestoreOrders, ...guestOrders];
+    merged.sort((a, b) => String(b.orderNumber).localeCompare(String(a.orderNumber)));
+    return merged;
+  }, [firestoreOrders, guestOrders]);
   const [customers, setCustomers] = useState<UserProfile[]>([]);
   const [razorpayStatus, setRazorpayStatus] = useState(false);
 
@@ -256,14 +264,33 @@ export function AdminDashboardPage() {
     }
   }, [isAdmin, adminBearerToken, fetchAdminMedia]);
 
+  const fetchGuestOrders = useCallback(async (tokenOverride?: string) => {
+    const activeToken = tokenOverride || adminBearerToken;
+    if (!activeToken) return;
+    try {
+      const res = await fetch('/api/admin/orders', {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const data = (await res.json()) as { orders?: Order[] };
+        if (Array.isArray(data.orders)) {
+          setGuestOrders(data.orders);
+        }
+      }
+    } catch {
+      // ignore offline server
+    }
+  }, [adminBearerToken]);
+
   useEffect(() => {
     if (!isAdmin || !adminBearerToken) return;
+    void fetchGuestOrders(adminBearerToken);
+
     const unsubOrders = onSnapshot(
       collection(db, 'orders'),
       (snap) => {
         const list = snap.docs.map((d) => d.data() as Order);
-        list.sort((a, b) => String(b.orderNumber).localeCompare(String(a.orderNumber)));
-        setOrders(list);
+        setFirestoreOrders(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'orders')
     );
@@ -280,7 +307,7 @@ export function AdminDashboardPage() {
       unsubOrders();
       unsubCustomers();
     };
-  }, [isAdmin, adminBearerToken]);
+  }, [isAdmin, adminBearerToken, fetchGuestOrders]);
 
   const metrics = useMemo(() => {
     const validOrders = orders.filter((o) => o.status !== 'Cancelled');
@@ -759,6 +786,35 @@ export function AdminDashboardPage() {
       Cancelled: 'Order cancelled by boutique administration.',
     };
 
+    if (order.userId === 'guest') {
+      if (!adminBearerToken) {
+        showToast('Please unlock the Admin Panel first.', 'error');
+        return;
+      }
+      try {
+        const res = await fetch(
+          `/api/admin/orders/${encodeURIComponent(order.orderNumber)}/status`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${adminBearerToken}`,
+            },
+            body: JSON.stringify({ status: nextStatus }),
+          }
+        );
+        if (!res.ok) {
+          showToast('Failed to update guest order status.', 'error');
+          return;
+        }
+        await fetchGuestOrders(adminBearerToken);
+        showToast(`Order ${order.orderNumber} updated to ${nextStatus}.`, 'success');
+      } catch {
+        showToast('Unable to update order status.', 'error');
+      }
+      return;
+    }
+
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'orders', order.id), {
@@ -836,6 +892,18 @@ export function AdminDashboardPage() {
           >
             Sign In with Google
           </button>
+          {storeAuthError && (
+            <div className="mt-4 p-3 border border-red-200 bg-red-50 text-xs text-red-800 text-left space-y-2">
+              <p>{storeAuthError}</p>
+              <button
+                type="button"
+                onClick={clearAuthError}
+                className="underline font-semibold"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );

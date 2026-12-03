@@ -88,9 +88,12 @@ interface StoreContextValue {
   applyCouponCode: (code: string) => { ok: boolean; message: string };
   removeCoupon: () => void;
   toggleWishlist: (productId: string) => Promise<void>;
-  signInWithGoogle: () => Promise<void>;
+  authError: string | null;
+  clearAuthError: () => void;
+  signInWithGoogle: () => Promise<boolean>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   signUpWithEmail: (name: string, email: string, password: string) => Promise<void>;
+  resendVerificationEmail: () => Promise<void>;
   sendPasswordReset: (email: string) => Promise<void>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
@@ -98,6 +101,49 @@ interface StoreContextValue {
 }
 
 const StoreContext = createContext<StoreContextValue | undefined>(undefined);
+
+function formatFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const message = err instanceof Error ? err.message : String(err || '');
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+
+  if (code === 'auth/unauthorized-domain' || message.includes('unauthorized-domain')) {
+    return `Google Sign-In is blocked on "${host}". Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains, or place a COD order directly without signing in.`;
+  }
+  if (code === 'auth/popup-blocked' || message.includes('popup-blocked')) {
+    return 'Google sign-in popup was blocked by your browser. Please allow popups for this site and try again.';
+  }
+  if (
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request' ||
+    message.includes('popup-closed-by-user')
+  ) {
+    return 'Google sign-in window was closed before completing login. Please try again.';
+  }
+  if (code === 'auth/operation-not-allowed' || message.includes('operation-not-allowed')) {
+    return 'This sign-in method is not enabled in Firebase Authentication settings.';
+  }
+  if (code === 'auth/network-request-failed' || message.includes('network-request-failed')) {
+    return 'Network connection error while contacting Google Sign-In. Please retry.';
+  }
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return 'Incorrect email address or password. Please check and try again.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return 'An account with this email already exists. Please sign in instead.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'Too many login attempts. Please wait a few minutes and try again.';
+  }
+  return message || 'Sign-in failed. Please try again.';
+}
 
 const CART_STORAGE_KEY = 'nfd_cart_v1';
 const WISHLIST_STORAGE_KEY = 'nfd_wishlist_v1';
@@ -147,6 +193,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   });
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
 
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -668,44 +719,87 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [wishlistIds, user, userProfile, showToast]
   );
 
-  const signInWithGoogle = useCallback(async () => {
-    await signInWithPopup(auth, googleProvider);
-    showToast('Signed in successfully.', 'success');
+  const signInWithGoogle = useCallback(async (): Promise<boolean> => {
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showToast('Signed in successfully with Google.', 'success');
+      return true;
+    } catch (err) {
+      const friendly = formatFirebaseAuthError(err);
+      setAuthError(friendly);
+      showToast(friendly, 'error');
+      return false;
+    }
   }, [showToast]);
 
   const signInWithEmail = useCallback(
     async (email: string, password: string) => {
-      await signInWithEmailAndPassword(auth, email, password);
-      showToast('Signed in successfully.', 'success');
+      setAuthError(null);
+      try {
+        await signInWithEmailAndPassword(auth, email, password);
+        showToast('Signed in successfully.', 'success');
+      } catch (err) {
+        const friendly = formatFirebaseAuthError(err);
+        setAuthError(friendly);
+        throw new Error(friendly);
+      }
     },
     [showToast]
   );
 
   const signUpWithEmail = useCallback(
     async (name: string, email: string, password: string) => {
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      await updateProfile(cred.user, { displayName: name });
-      await sendEmailVerification(cred.user);
-      showToast('Account created. Please check your email to verify your address.', 'success');
+      setAuthError(null);
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        await updateProfile(cred.user, { displayName: name });
+        await sendEmailVerification(cred.user);
+        showToast('Account created. Please check your email inbox to verify your address.', 'success');
+      } catch (err) {
+        const friendly = formatFirebaseAuthError(err);
+        setAuthError(friendly);
+        throw new Error(friendly);
+      }
     },
     [showToast]
   );
 
+  const resendVerificationEmail = useCallback(async () => {
+    if (!auth.currentUser) return;
+    try {
+      await sendEmailVerification(auth.currentUser);
+      showToast('Verification link sent to your email address.', 'success');
+    } catch (err) {
+      const friendly = formatFirebaseAuthError(err);
+      showToast(friendly, 'error');
+    }
+  }, [showToast]);
+
   const sendPasswordReset = useCallback(
     async (email: string) => {
-      await sendPasswordResetEmail(auth, email);
-      showToast('Password reset link sent to your email.', 'success');
+      setAuthError(null);
+      try {
+        await sendPasswordResetEmail(auth, email);
+        showToast('Password reset link sent to your email.', 'success');
+      } catch (err) {
+        const friendly = formatFirebaseAuthError(err);
+        setAuthError(friendly);
+        throw new Error(friendly);
+      }
     },
     [showToast]
   );
 
   const logout = useCallback(async () => {
+    setAuthError(null);
     await signOut(auth);
     showToast('You have signed out.', 'info');
   }, [showToast]);
 
   const refreshProfile = useCallback(async () => {
     if (auth.currentUser) {
+      await auth.currentUser.reload().catch(() => {});
       await loadUserProfile(auth.currentUser);
     }
   }, [loadUserProfile]);
@@ -739,9 +833,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         applyCouponCode,
         removeCoupon,
         toggleWishlist,
+        authError,
+        clearAuthError,
         signInWithGoogle,
         signInWithEmail,
         signUpWithEmail,
+        resendVerificationEmail,
         sendPasswordReset,
         logout,
         refreshProfile,

@@ -31,19 +31,54 @@ export function OrderTrackingPage() {
     setLoading(true);
     setErrorMsg('');
     setResult(null);
+    const trackingKey = `${cleanOrd}-${cleanMob}`;
+    let found: OrderTracking | null = null;
+
+    // 1. Check Firestore orderTracking collection
     try {
-      const trackingKey = `${cleanOrd}-${cleanMob}`;
       const snap = await getDoc(doc(db, 'orderTracking', trackingKey));
-      if (!snap.exists()) {
-        setErrorMsg('No matching order found. Please verify your Order Number and 10-digit mobile number.');
-      } else {
-        setResult(snap.data() as OrderTracking);
+      if (snap.exists()) {
+        found = snap.data() as OrderTracking;
       }
     } catch {
-      setErrorMsg('Unable to look up tracking details right now. Please try again.');
-    } finally {
-      setLoading(false);
+      // fall through to server / local lookup
     }
+
+    // 2. Check Express server guest COD tracking endpoint
+    if (!found) {
+      try {
+        const res = await fetch(
+          `/api/orders/track?order=${encodeURIComponent(cleanOrd)}&mobile=${encodeURIComponent(cleanMob)}`
+        );
+        if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+          found = (await res.json()) as OrderTracking;
+        }
+      } catch {
+        // fall through to local fallback
+      }
+    }
+
+    // 3. Check local browser fallback (for static deployments without Express server)
+    if (!found) {
+      try {
+        const raw = localStorage.getItem('nfd_local_tracking_v1');
+        if (raw) {
+          const map = JSON.parse(raw) as Record<string, OrderTracking>;
+          if (map[trackingKey]) found = map[trackingKey];
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (found) {
+      setResult(found);
+    } else {
+      setErrorMsg(
+        'No matching order found. Please verify your Order Number and 10-digit mobile number.'
+      );
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
